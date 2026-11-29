@@ -1,8 +1,9 @@
-"""Teacher-student: teacher dùng thêm EOG/EEG/PVT (chỉ có lúc train), student chỉ dùng 22 đặc trưng mặt.
+"""Teacher-student: teacher dùng thêm nhắm mắt/EOG/EEG/PVT, student chỉ dùng 13 đặc trưng mặt.
 
 Teacher  = logistic trên trung bình cửa sổ của phiên ([mặt + thông tin đặc quyền]) -> KSS phiên.
+           Thông tin đặc quyền gồm cả tín hiệu nhắm mắt (model mắt), EOG, EEG, PVT.
            Áp lên từng cửa sổ để ra xác suất mềm theo từng phút.
-Student  = logistic trên TỪNG cửa sổ, chỉ đặc trưng mặt, nhãn mềm:
+Student  = logistic trên TỪNG cửa sổ, chỉ 13 đặc trưng mặt (KHÔNG có tín hiệu nhắm mắt), nhãn mềm:
               y = alpha * onehot(KSS phiên) + (1 - alpha) * P_teacher(cửa sổ)
            Điểm của phiên = trung bình xác suất các cửa sổ. Model chạy trên ESP không đổi (~23 tham số).
 alpha = 1 là student không teacher (cùng cách train theo cửa sổ) -> mốc so sánh công bằng.
@@ -20,7 +21,7 @@ import numpy as np
 from scipy.stats import spearmanr
 from sklearn.linear_model import LogisticRegression
 
-from features import DEVICE_FEATURES, build
+from features import DEVICE_FEATURES, EYE_FEATURES, STUDENT_FEATURES, build
 from privileged import EEG_FEATURES, EOG_FEATURES, PRIV_FEATURES, PVT_FEATURES, session_priv
 from train import fit_predict_lr, loso, normalize, score, to_class
 
@@ -28,10 +29,12 @@ warnings.filterwarnings("ignore")
 C = 0.3
 
 TEACHERS = {
+    "T_eye": EYE_FEATURES,                     # tín hiệu nhắm mắt: trò không được dùng, thầy thì được
     "T_eog": EOG_FEATURES,
     "T_eog_eeg": EOG_FEATURES + EEG_FEATURES,
     "T_pvt": PVT_FEATURES,
     "T_full": EOG_FEATURES + EEG_FEATURES + PVT_FEATURES,
+    "T_all": EYE_FEATURES + EOG_FEATURES + EEG_FEATURES + PVT_FEATURES,
 }
 
 
@@ -40,13 +43,13 @@ def load(n_cls, win=60.0, stride=30.0):
     for b in bags:
         edges, F = session_priv(f"{b['subject']}-{b['test']}", win, stride)
         idx = [int(np.argmin(np.abs(edges[:, 0] - e[0]))) for e in b["edges"]]
-        b["X"] = np.c_[b["X"], F[idx]]                     # cột: 22 mặt + 14 đặc quyền
+        b["X"] = np.c_[b["X"], F[idx]]                     # cột: đặc trưng mặt (trò + nhắm mắt) + 14 đặc quyền
         b["y"] = to_class(b["kss"], n_cls)
     return normalize(bags, "enroll")
 
 
 ALL = DEVICE_FEATURES + PRIV_FEATURES
-FACE = list(range(len(DEVICE_FEATURES)))
+FACE = [DEVICE_FEATURES.index(k) for k in STUDENT_FEATURES]   # đặc trưng của trò (không có nhắm mắt)
 
 
 def cols(names):

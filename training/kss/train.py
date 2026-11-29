@@ -6,7 +6,7 @@ Nhãn chỉ là KSS thật của từng phiên (phương án C: không tự gán
 So sánh:
   majority          luôn đoán lớp nhiều nhất của tập train
   test_index        "lần đo 2/3 thì buồn ngủ" (KHÔNG dùng camera, chỉ để biết mức "dễ")
-  perclos_thr       1 ngưỡng PERCLOS trung bình phiên, chọn trên tập train
+  perclos_thr       1 ngưỡng PERCLOS trung bình phiên (THAM CHIẾU: dùng tín hiệu nhắm mắt, không dùng trên ESP)
   lr_mean           hồi quy logistic trên trung bình các cửa sổ của phiên
   mil               MLP cho từng cửa sổ + attention pooling (MIL), ensemble nhiều seed
 Mỗi cái chạy với 2 kiểu chuẩn hoá:
@@ -14,7 +14,7 @@ Mỗi cái chạy với 2 kiểu chuẩn hoá:
   enroll            trừ baseline cá nhân = 3 cửa sổ đầu của phiên sớm nhất của người đó
                     (trên ESP tương ứng: đăng ký khuôn mặt 2 phút lúc tỉnh táo)
 
-    python train.py                 # nhị phân KSS<=5 / >=6, đặc trưng ESP
+    python train.py                 # nhị phân KSS<=5 / >=6, 13 đặc trưng (không nhắm mắt)
     python train.py --classes 3     # <=4 / 5-7 / 8-9
     python train.py --source kinect # cùng pipeline nhưng mắt lấy từ landmark Kinect (tham chiếu)
     python train.py --perm 50       # thêm kiểm định hoán vị nhãn
@@ -46,10 +46,13 @@ def normalize(bags, mode):
     out = []
     for b in bags:
         X = b["X"].copy()
+        extra = {}
         if mode == "enroll":
             first = min((o for o in bags if o["subject"] == b["subject"]), key=lambda o: o["test"])
             X = X - np.nanmedian(first["X"][:3], 0)
-        out.append({**b, "X": np.nan_to_num(X)})
+            if "perclos" in b:
+                extra["perclos"] = b["perclos"] - np.nanmedian(first["perclos"][:3])
+        out.append({**b, "X": np.nan_to_num(X), **extra})
     return out
 
 
@@ -71,10 +74,7 @@ def fit_predict_test_index(tr, te, n):
 
 
 def fit_predict_perclos(tr, te, n):
-    if "perclos" not in FEATS:
-        return fit_predict_majority(tr, te, n)
-    j = FEATS.index("perclos")
-    f = lambda bs: np.array([b["X"][:, j].mean() for b in bs])
+    f = lambda bs: np.array([b["perclos"].mean() for b in bs])   # tham chiếu: tín hiệu nhắm mắt
     xtr, ytr = f(tr), np.array([b["y"] for b in tr])
     cand = np.unique(xtr)
     if n == 2:
@@ -211,8 +211,10 @@ def main():
     global FEATS
     FEATS = FEATURE_SETS[args.features]
     cols = [DEVICE_FEATURES.index(k) for k in FEATS]
+    j_perclos = DEVICE_FEATURES.index("perclos")
     for b in raw:
         b["y"] = to_class(b["kss"], n)
+        b["perclos"] = b["X"][:, j_perclos]
         b["X"] = b["X"][:, cols]
     print(f"[{args.features}: {len(FEATS)} đặc trưng] {len(raw)} phiên, {sum(len(b['X']) for b in raw)} cửa sổ, nguồn mắt = {args.source}, "
           f"phân bố lớp = {np.bincount([b['y'] for b in raw])}")

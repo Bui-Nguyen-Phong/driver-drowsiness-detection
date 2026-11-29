@@ -21,25 +21,29 @@ EMA = 0.5                                  # METRIC_SMOOTHING của firmware
 LONG_CLOSURE_S = 0.5
 NOD_DELTA = 0.10                           # gật: pitch vượt trung vị cửa sổ + 0.10 (theo khoảng cách 2 mắt)
 # Nhóm đặc trưng (chọn bằng train.py --features)
-EYE_FEATURES = ["valid", "perclos", "p_mean", "blink_rate", "blink_dur_mean", "blink_dur_p90", "long_closure"]
+# Tín hiệu nhắm mắt (model mắt) KHÔNG dùng cho model KSS: nhắm mắt đã có cảnh báo riêng, model KSS phải
+# phát hiện buồn ngủ TRƯỚC khi người lái nhắm mắt. Nhóm này chỉ còn để so sánh (--features eye / with_eye).
+# EAR từ PFLD cũng không dùng (landmark mắt của PFLD không đủ chính xác).
+EYE_FEATURES = ["perclos", "p_mean", "blink_rate", "blink_dur_mean", "blink_dur_p90", "long_closure"]
 MOUTH_FEATURES = ["mar_p95", "yawn_frac"]
 HEAD_FEATURES = ["pitch_mean", "pitch_std", "nod_rate", "yaw_mean", "yaw_std", "roll_std", "motion", "scale_std"]
 BROW_FEATURES = ["brow_mean", "brow_std", "brow_p95"]
-LMK_EYE_FEATURES = ["ear_med", "ear_std"]
-DEVICE_FEATURES = EYE_FEATURES + LMK_EYE_FEATURES + MOUTH_FEATURES + HEAD_FEATURES + BROW_FEATURES
-FEATURE_SETS = {
-    "v1": EYE_FEATURES + LMK_EYE_FEATURES + MOUTH_FEATURES + ["pitch_mean", "pitch_std", "motion"],
-    "eye": EYE_FEATURES,
-    "landmark": LMK_EYE_FEATURES + MOUTH_FEATURES + HEAD_FEATURES + BROW_FEATURES,
-    "head_brow": HEAD_FEATURES + BROW_FEATURES,
-    "eye+mouth": EYE_FEATURES + MOUTH_FEATURES,
-    "eye+head": EYE_FEATURES + HEAD_FEATURES,
-    "eye+brow": EYE_FEATURES + BROW_FEATURES,
-    "all": DEVICE_FEATURES,
-}
+STUDENT_FEATURES = MOUTH_FEATURES + HEAD_FEATURES + BROW_FEATURES          # 13 đặc trưng của model trên ESP
+DEVICE_FEATURES = STUDENT_FEATURES + EYE_FEATURES                          # mọi cột được tính
 # Bỏ các đặc trưng "mức tuyệt đối" (phụ thuộc vị trí camera / tư thế ngồi), chỉ giữ dao động và sự kiện
-LEVEL_FEATURES = {"ear_med", "pitch_mean", "yaw_mean", "brow_mean"}
-FEATURE_SETS["dynamic"] = [k for k in DEVICE_FEATURES if k not in LEVEL_FEATURES]
+LEVEL_FEATURES = {"pitch_mean", "yaw_mean", "brow_mean"}
+FEATURE_SETS = {
+    "all": STUDENT_FEATURES,
+    "dynamic": [k for k in STUDENT_FEATURES if k not in LEVEL_FEATURES],
+    "head": HEAD_FEATURES,
+    "brow": BROW_FEATURES,
+    "head_brow": HEAD_FEATURES + BROW_FEATURES,
+    "mouth+head": MOUTH_FEATURES + HEAD_FEATURES,
+    "mouth+brow": MOUTH_FEATURES + BROW_FEATURES,
+    # chỉ để so sánh, KHÔNG dùng cho model trên ESP:
+    "eye": EYE_FEATURES,
+    "with_eye": STUDENT_FEATURES + EYE_FEATURES,
+}
 
 
 def kss_table():
@@ -98,8 +102,8 @@ def session_series(name, source="device"):
     box = d["box"]
     bw = np.maximum(box[:, 2] - box[:, 0], 1)
     ctr = np.c_[(box[:, 0] + box[:, 2]) / 2, (box[:, 1] + box[:, 3]) / 2] / bw[:, None]
-    valid = ~np.isnan(p) & d["face"]
-    return dict(t=t, p=p, closed=closed & valid, valid=valid, ear=ema(d["ear_pfld"]), mar=ema(d["mar_pfld"]),
+    valid = d["face"] & ~np.isnan(pts[:, 30, 0])          # có mặt + có landmark (không phụ thuộc model mắt)
+    return dict(t=t, p=p, closed=closed & valid, valid=valid, mar=ema(d["mar_pfld"]),
                 pitch=ema(pitch), yaw=ema(yaw), roll=ema(roll), brow=ema(brow), ctr=ctr, scale=bw)
 
 
@@ -133,8 +137,6 @@ def window_features(S, a, b, mar_base):
         blink_dur_mean=dur.mean() if len(dur) else 0.0,
         blink_dur_p90=np.percentile(dur, 90) if len(dur) else 0.0,
         long_closure=dur[dur > LONG_CLOSURE_S].sum() / (b - a),
-        ear_med=np.nanmedian(S["ear"][m][v]),
-        ear_std=np.nanstd(S["ear"][m][v]),
         mar_p95=np.nanpercentile(mar, 95),
         yawn_frac=np.mean(mar > mar_base + 0.15),
         pitch_mean=np.nanmean(pitch),
