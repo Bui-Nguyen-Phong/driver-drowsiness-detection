@@ -312,6 +312,21 @@ Các nhóm nhỏ hơn cho kết quả 0.84–0.90, nên con số thực tế h�
 | Trò ← thầy, α = 0.7 | 0.60–0.69 | 0.68–0.69 | 0.68–0.70 |
 | Trò ← thầy, α ≤ 0.5 | 0.46–0.64 | 0.69–0.76 | 0.66–0.70 |
 
+**Thầy không có bất kỳ dữ liệu nào về mắt** (không model mắt, không EOG; `--teachers T_eeg,T_pvt,T_eeg_pvt`):
+
+| Model | 2 mức | ρ trong người | 3 mức |
+|---|---|---|---|
+| **`lr_mean` (trò, train theo phiên)** | **0.92** | 0.73 | **0.67** |
+| Trò theo cửa sổ, không thầy (α=1) | 0.82 | 0.70 | 0.62 |
+| Thầy T_eeg (13 + EEG) | 0.89 | 0.73 | 0.53 |
+| Thầy T_pvt (13 + PVT) | 0.90 | 0.77 | 0.67 |
+| Thầy T_eeg_pvt (13 + EEG + PVT) | 0.90 | 0.79 | 0.67 |
+| Trò ← T_eeg, α = 0.7 / 0.5 / 0.3 / 0 | 0.82 / 0.87 / 0.87 / 0.82 | 0.69–0.73 | 0.62 / 0.60 / 0.60 / 0.55 |
+| Trò ← T_pvt, α = 0.7 / 0.5 / 0.3 / 0 | 0.87 / 0.87 / 0.89 / 0.87 | 0.70–0.71 | 0.64 / 0.64 / 0.60 / 0.57 |
+| Trò ← T_eeg_pvt, α = 0.7 / 0.5 / 0.3 / 0 | 0.84 / 0.84 / 0.89 / 0.89 | 0.70–0.71 | 0.62 / 0.55 / 0.55 / 0.62 |
+
+Kết luận giống các thầy khác: thầy (≤ 0.90) không vượt `lr_mean` (0.92), trò học từ thầy không vượt quá 0.89.
+
 **Kết luận thầy-trò:**
 1. **Thầy không giỏi hơn trò.** Thầy tốt nhất đạt 0.90 (T_pvt, T_full), dưới mức 0.92 của `lr_mean`.
    Thêm tín hiệu nhắm mắt vào thầy (T_eye, T_all) cũng không giúp: 0.82–0.85.

@@ -33,6 +33,9 @@ TEACHERS = {
     "T_eog": EOG_FEATURES,
     "T_eog_eeg": EOG_FEATURES + EEG_FEATURES,
     "T_pvt": PVT_FEATURES,
+    # không có bất kỳ dữ liệu nào về mắt (không model mắt, không EOG):
+    "T_eeg": EEG_FEATURES,
+    "T_eeg_pvt": EEG_FEATURES + PVT_FEATURES,
     "T_full": EOG_FEATURES + EEG_FEATURES + PVT_FEATURES,
     "T_all": EYE_FEATURES + EOG_FEATURES + EEG_FEATURES + PVT_FEATURES,
 }
@@ -137,6 +140,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--classes", type=int, default=2, choices=[2, 3])
     ap.add_argument("--alphas", default="0.7,0.5,0.3,0.0")
+    ap.add_argument("--teachers", default=",".join(TEACHERS))
     args = ap.parse_args()
     n = args.classes
     bags = load(n)
@@ -160,7 +164,8 @@ def main():
     P, inst = run(bags, n, None, 1.0)
     show("student alpha=1 (khong T)", P, inst)
     print()
-    for tname, feats in TEACHERS.items():
+    for tname in args.teachers.split(","):
+        feats = TEACHERS[tname]
         c = FACE + cols(feats)
         P, inst = teacher_loso(bags, n, c)
         show(f"{tname} (teacher, mat+)", P, inst)
