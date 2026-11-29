@@ -385,14 +385,37 @@ Lần nào cũng có α = 0.5 hoặc `session` α = 0, tức là thầy luôn đ
 - Kết quả thật: 0.87. Phân phối ngẫu nhiên: 0.30–0.59.
 - p = 0.032. Đây là mức nhỏ nhất đo được với 30 lần; 1 trong 31 trường hợp là chính kết quả thật.
 
+**Kiểm chứng thêm (`verify.py`, ~70 phút):**
+
+| | Thầy F_pvtface_eeg | Trò ← thầy (lồng nhau) | Trò không thầy (lồng nhau) |
+|---|---|---|---|
+| bal_acc | **0.925** | **0.894** | 0.844 |
+| AUC | 0.938 | 0.909 | 0.866 |
+| log-loss (thấp = xác suất đáng tin hơn) | 0.376 | 0.429 | 0.812 |
+| Bootstrap theo người, khoảng 95 % của bal_acc | [0.83, 1.00] | [0.80, 0.98] | [0.75, 0.94] |
+| Tỉ lệ bootstrap có bal_acc > 0.85 | 95 % | 82 % | 45 % |
+
+- **Hoán vị toàn bộ quy trình lồng nhau.** Mỗi lần hoán vị chạy lại từ đầu cả bước chọn cấu hình, thầy và trò.
+  - 20 lần hoán vị cho trung bình 0.47 và lớn nhất 0.675. Kết quả thật là 0.894.
+  - p = 0.048. Với 20 lần hoán vị thì p không thể nhỏ hơn mức này.
+  - Như vậy chính con số 0.89 đã được kiểm định, không chỉ một cấu hình cố định.
+- **Thầy có giúp trò không:**
+  - Hiệu số trò có thầy − trò không thầy (bootstrap theo người): bal_acc +0.049, khoảng 95 % [0.00, +0.11]; AUC +0.046, khoảng 95 % [0.00, +0.12].
+  - Xét **từng cấu hình riêng lẻ**, 17/18 cấu hình có thầy có AUC cao hơn trò không thầy (0.87). Kiểm định dấu cho p < 0.001.
+  - bal_acc thì chỉ 5/18 cấu hình bằng hoặc hơn mốc 0.87: ngưỡng 0.5 trên 36 phiên rất nhiễu.
+  - Log-loss giảm một nửa (0.81 → 0.43): trò học từ thầy cho xác suất ít "tự tin sai" hơn.
+- **Thầy hơn trò:** 0.925 so với 0.894, tức +0.03. Khoảng 95 % [−0.05, +0.11], 71 % mẫu bootstrap thầy hơn trò.
+  Đúng chiều nhưng chưa có ý nghĩa thống kê với 14 người.
+
 **Kết luận và điều cần nói rõ:**
-1. **Thầy chính xác hơn trò khoảng 0.04** (0.93 so với 0.89). Thầy dùng PVT và EEG, những thứ ESP không có.
-2. **Trò cuối cùng đạt 0.89 (> 0.85)** chỉ bằng camera, không có tín hiệu nhắm mắt.
-3. **Thầy có giúp trò**: 0.84 → 0.89 khi so với trò không thầy được chọn C cùng cách lồng nhau.
-   Nhưng lợi ích này **nhỏ so với sai số**:
-   - Với 36 phiên, mỗi phiên sai thêm hay bớt làm thay đổi khoảng 3%.
+1. **Trò cuối cùng 0.89 (> 0.85)**, chỉ dùng camera, không có tín hiệu nhắm mắt.
+   Hoán vị toàn bộ quy trình cho p = 0.048. Khoảng 95 % [0.80, 0.98].
+2. **Thầy 0.93 > trò 0.89 > trò không thầy 0.84.** Thầy dùng PVT và EEG, những thứ ESP không có.
+3. **Lợi ích của thầy rõ nhất ở AUC và log-loss** (17/18 cấu hình), ít rõ ở bal_acc.
+   - Với 36 phiên, mỗi phiên sai thêm hay bớt làm bal_acc thay đổi khoảng 3%.
    - Trò không thầy với C = 0.3 cố định cũng đạt 0.87.
-   - Nên hiểu là thầy giúp **ổn định** trò rút gọn, không phải tăng mạnh độ chính xác.
+   - Khoảng cách thầy − trò (0.03) và trò − không thầy (0.05) đều đúng chiều nhưng chưa chắc chắn thống kê.
+   - Cần thêm người để khẳng định.
 4. **Chọn trò `dynamic` là quyết định thiết kế, không phải tối ưu trên kết quả:**
    - Lý do: bỏ mức tuyệt đối làm model ít phụ thuộc vào vị trí camera (mục 5.4).
    - Trò 13 đặc trưng không thầy (`lr_mean`, 0.92) vẫn là số cao nhất. Ở đó thầy không vượt được trò.
@@ -473,6 +496,7 @@ uv pip install --python .venv/bin/python torch --index-url https://download.pyto
     --teachers F_pvt,F_pvtface_eeg,F_nooeye --modes session,kss_split --K 2,4 --alphas 0.5,0.0
 .venv/bin/python distill2.py --nested --no_teacher_only --student dynamic --Cs 0.1,0.3,1 --teachers F_pvt
 .venv/bin/python distill2.py --teachers F_pvtface_eeg --fixed F_pvtface_eeg,kss_split,4,0.5,dynamic --perm 30
+.venv/bin/python verify.py --perm 20 --jobs 7            # hoán vị toàn bộ quy trình lồng nhau + bootstrap (~70 phút)
 ```
 
 Model và dữ liệu ngoài repo:
@@ -486,4 +510,5 @@ Model và dữ liệu ngoài repo:
 | `train.py` | Các model, calibration, đánh giá leave-one-subject-out, kiểm định hoán vị |
 | `privileged.py` | Đặc trưng EOG/EEG/PVT theo cửa sổ cho thầy (cache `features/priv_*.npz`) |
 | `distill.py` | Thầy-trò, bỏ 1 người lồng nhau |
+| `verify.py` | Kiểm chứng distill2: hoán vị cả quy trình lồng nhau, bootstrap theo người, từng cấu hình |
 | `distill2.py` | Thầy ghép muộn, trò rút gọn, chia KSS theo đoạn, chọn cấu hình lồng nhau, kiểm định hoán vị |
