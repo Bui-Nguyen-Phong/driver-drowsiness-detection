@@ -406,6 +406,17 @@ Lần nào cũng có α = 0.5 hoặc `session` α = 0, tức là thầy luôn đ
   - Log-loss giảm một nửa (0.81 → 0.43): trò học từ thầy cho xác suất ít "tự tin sai" hơn.
 - **Thầy hơn trò:** 0.925 so với 0.894, tức +0.03. Khoảng 95 % [−0.05, +0.11], 71 % mẫu bootstrap thầy hơn trò.
   Đúng chiều nhưng chưa có ý nghĩa thống kê với 14 người.
+  - Kiểm tra trên các thước đo liên tục (bootstrap cặp theo người), thầy hơn trò ở cả bốn thước đo:
+
+    | Thước đo | Thầy hơn trò | Khoảng 95 % | Tỉ lệ bootstrap thầy hơn |
+    |---|---|---|---|
+    | bal_acc | +0.03 | [−0.05, +0.11] | 71 % |
+    | AUC | +0.026 | [−0.02, +0.10] | 73 % |
+    | log-loss | −0.053 | [−0.06, +0.16] | 83 % |
+    | Brier | −0.027 | [−0.02, +0.07] | 88 % |
+
+  - Khoảng cách nhất quán nhưng nhỏ hơn mức DROZY phân giải được. Với 14 người, chỉ khác biệt khoảng ≥ 0.1 mới kiểm định được.
+  - Không chọn thêm cấu hình để nới khoảng cách: làm vậy là tối ưu trên chính tập đánh giá.
 
 **Kết luận và điều cần nói rõ:**
 1. **Trò cuối cùng 0.89 (> 0.85)**, chỉ dùng camera, không có tín hiệu nhắm mắt.

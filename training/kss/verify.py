@@ -67,6 +67,7 @@ def main():
     ap.add_argument("--perm", type=int, default=20)
     ap.add_argument("--boot", type=int, default=2000)
     ap.add_argument("--jobs", type=int, default=7)
+    ap.add_argument("--skip_configs", action="store_true", help="chỉ chạy LOSO lồng nhau + bootstrap")
     args = ap.parse_args()
     bags = d.load(N)
     y = np.array([b["y"] for b in bags])
@@ -100,6 +101,11 @@ def main():
             for k in ("T", "S", "NT"):
                 aucs[k].append(au[k])
             aucs["S-NT"].append(au["S"] - au["NT"])
+            aucs.setdefault("T-S", []).append(au["T"] - au["S"])
+            ll = {k: log_loss(yy, P[idx].clip(1e-6), labels=[0, 1]) for k, P in zip(["T", "S"], res.values())}
+            br = {k: np.mean((P[idx][:, 1] - yy) ** 2) for k, P in zip(["T", "S"], res.values())}
+            aucs.setdefault("logloss S-T", []).append(ll["S"] - ll["T"])
+            aucs.setdefault("Brier S-T", []).append(br["S"] - br["T"])
         print(f"\nBootstrap theo người ({args.boot} lần), khoảng tin cậy 95%:")
         for k, v in stats.items():
             v = np.array(v)
@@ -109,8 +115,11 @@ def main():
                   f"  P(>0.85)={np.mean(v > 0.85):.2f}")
         for k, v in aucs.items():
             v = np.array(v)
-            print(f"  AUC     {k:<5} {np.mean(v):.3f}  [{np.percentile(v, 2.5):.3f}, {np.percentile(v, 97.5):.3f}]")
+            print(f"  {k:<13} {np.mean(v):.3f}  [{np.percentile(v, 2.5):.3f}, {np.percentile(v, 97.5):.3f}]"
+                  f"  P(>0)={np.mean(v > 0):.2f}")
 
+        if args.skip_configs:
+            return
         # ---- 3. từng cấu hình có thầy vs mốc không thầy (LOSO ngoài) ----
         print("\nTừng cấu hình (LOSO ngoài, không dùng để chọn):")
         base = d2.evaluate(bags, NT_CFGS[1], N)
