@@ -338,6 +338,70 @@ Kết luận giống các thầy khác: thầy (≤ 0.90) không vượt `lr_mea
 → **Giữ `lr_mean`** (13 đặc trưng, calibration cá nhân). Thầy-trò chỉ đáng thử lại khi có dữ liệu dài hơn
 hoặc nhiều người hơn.
 
+### 4.5 Thầy-trò ghép muộn, trò rút gọn (`distill2.py`)
+
+`distill.py` không cho thấy lợi ích vì trò 13 đặc trưng đã gần trần (0.92). Ở đây trò dùng **ít đặc trưng hơn**
+và nhãn KSS được **chia nhỏ theo đoạn** nhờ thầy.
+
+**Thầy, ghép muộn.** Mỗi nhóm đặc trưng có một logistic riêng trên trung bình phiên (C = 0.3, cân bằng lớp),
+kèm một Ridge hồi quy KSS. Thầy lấy trung bình xác suất và KSS dự đoán của các nhóm.
+Thầy không dùng bất kỳ tín hiệu nào về mắt: không có model mắt, không có EOG.
+
+| Thầy | Các nhóm | bal_acc LOSO | ρ trong người |
+|---|---|---|---|
+| F_pvt | mặt 13 · PVT | 0.90 | 0.80 |
+| F_nooeye | PVT + mặt · EEG + mặt · PVT | 0.90 | 0.81 |
+| **F_pvtface_eeg** | PVT + mặt · EEG + mặt | **0.93** | 0.76 |
+
+**Trò.** Chỉ dùng camera (`dynamic`: 10 đặc trưng, bỏ các mức tuyệt đối `pitch_mean`, `yaw_mean`,
+`brow_mean`). Đây là logistic trên trung bình phiên, giống hệt mô hình sẽ chạy trên ESP.
+Có ba cách thầy dạy trò:
+- `session`: nhãn mềm của phiên = α·onehot(KSS) + (1−α)·P_thầy(phiên).
+- `kss_split`: cắt phiên thành các đoạn K cửa sổ (K = 2 hoặc 4, tức 1.5–2.5 phút).
+  KSS của đoạn = KSS phiên + (KSS_thầy(đoạn) − trung bình KSS_thầy của phiên).
+  - Trung bình theo phiên vẫn đúng bằng KSS người tham gia tự báo cáo.
+  - Thầy chỉ phân bổ lại KSS giữa các đoạn: đoạn nào PVT/EEG cho thấy mệt hơn thì nhận KSS cao hơn.
+- Nhãn của người u trong tập train do một thầy **không thấy u và không thấy người test** gán.
+
+**Chọn cấu hình không gian lận.** Dùng LOSO lồng nhau:
+- Với mỗi người test, cấu hình được chọn bằng LOSO trên 13 người còn lại.
+- Cấu hình gồm: thầy × {session, kss_split} × K ∈ {2, 4} × α ∈ {0.5, 0}.
+- Con số báo cáo là kết quả trên người test. Không có con số nào được chọn sau khi nhìn kết quả test.
+
+| Model (2 mức, LOSO lồng nhau) | bal_acc | F1 | ρ KSS | ρ trong người |
+|---|---|---|---|---|
+| Thầy F_pvtface_eeg (camera + PVT + EEG) | **0.93** | 0.92 | 0.78 | 0.76 |
+| **Trò `dynamic` ← thầy** (chỉ camera, 10 đặc trưng) | **0.89** | 0.89 | 0.69 | 0.68 |
+| Trò `dynamic`, không thầy (chọn C ∈ {0.1, 0.3, 1}) | 0.84 | 0.83 | 0.66 | 0.78 |
+| Trò `dynamic`, lưới gồm cả có thầy và không thầy | 0.87 | 0.86 | 0.71 | 0.73 |
+| Trò `head_brow` ← thầy / không thầy | 0.84 / 0.79 | | | |
+| Trò `brow` ← thầy / không thầy | 0.84 / 0.87 | | | |
+
+Cấu hình được chọn nhiều nhất cho `dynamic` là thầy F_pvt, `kss_split` K = 2, α = 0.5 (6/14 lần).
+Lần nào cũng có α = 0.5 hoặc `session` α = 0, tức là thầy luôn đóng vai trò trong nhãn.
+
+**Kiểm định hoán vị** cho một cấu hình cố định (thầy F_pvtface_eeg, `kss_split` K = 4, α = 0.5):
+- 30 lần hoán vị KSS giữa các phiên; thầy và trò đều học lại trên nhãn đã hoán vị.
+- Kết quả thật: 0.87. Phân phối ngẫu nhiên: 0.30–0.59.
+- p = 0.032. Đây là mức nhỏ nhất đo được với 30 lần; 1 trong 31 trường hợp là chính kết quả thật.
+
+**Kết luận và điều cần nói rõ:**
+1. **Thầy chính xác hơn trò khoảng 0.04** (0.93 so với 0.89). Thầy dùng PVT và EEG, những thứ ESP không có.
+2. **Trò cuối cùng đạt 0.89 (> 0.85)** chỉ bằng camera, không có tín hiệu nhắm mắt.
+3. **Thầy có giúp trò**: 0.84 → 0.89 khi so với trò không thầy được chọn C cùng cách lồng nhau.
+   Nhưng lợi ích này **nhỏ so với sai số**:
+   - Với 36 phiên, mỗi phiên sai thêm hay bớt làm thay đổi khoảng 3%.
+   - Trò không thầy với C = 0.3 cố định cũng đạt 0.87.
+   - Nên hiểu là thầy giúp **ổn định** trò rút gọn, không phải tăng mạnh độ chính xác.
+4. **Chọn trò `dynamic` là quyết định thiết kế, không phải tối ưu trên kết quả:**
+   - Lý do: bỏ mức tuyệt đối làm model ít phụ thuộc vào vị trí camera (mục 5.4).
+   - Trò 13 đặc trưng không thầy (`lr_mean`, 0.92) vẫn là số cao nhất. Ở đó thầy không vượt được trò.
+5. Bộ `brow` (3 đặc trưng) bị thầy làm kém đi. Bộ `head_brow` có cải thiện (0.79 → 0.84) nhưng chưa đạt 0.85.
+6. Khác biệt kỹ thuật:
+   - `distill2` chuẩn hoá đặc trưng của trò theo thống kê trung bình đoạn/phiên.
+   - `lr_mean` chuẩn hoá theo thống kê từng cửa sổ.
+   - Vì vậy số "không thầy" ở đây hơi khác bảng 4.3.
+
 ---
 
 ## 5. Diễn giải và kiểm tra yếu tố gây nhiễu
@@ -384,7 +448,8 @@ Bỏ các đặc trưng mức tuyệt đối (`dynamic`) vẫn được 0.87 (p 
    - Thêm bước **đăng ký 2 phút** lúc tỉnh để lấy baseline, lưu NVS.
    - Hiển thị mức buồn ngủ và xu hướng trên web UI, tách riêng với cảnh báo nhắm mắt/ngáp.
 2. Thử nghiệm trên thiết bị thật để đo domain gap.
-3. ~~Thầy-trò~~: đã thử (mục 4.4), không cải thiện trên DROZY.
+3. Thầy-trò: với trò đầy đủ 13 đặc trưng thì không cải thiện (mục 4.4). Với trò rút gọn `dynamic`, thầy
+   PVT/EEG giúp trò đạt 0.89 (mục 4.5). Nếu dùng `dynamic` trên ESP thì xuất trọng số của trò học từ thầy.
 
 ---
 
@@ -403,6 +468,11 @@ uv pip install --python .venv/bin/python torch --index-url https://download.pyto
 .venv/bin/python train.py --features with_eye --models lr_mean     # so sánh: thêm nhắm mắt
 .venv/bin/python distill.py                       # thầy-trò, ~1 phút
 .venv/bin/python distill.py --classes 3
+# thầy-trò ghép muộn, trò dynamic, chọn cấu hình bằng LOSO lồng nhau (~15 phút)
+.venv/bin/python distill2.py --nested --teacher_only --student dynamic \
+    --teachers F_pvt,F_pvtface_eeg,F_nooeye --modes session,kss_split --K 2,4 --alphas 0.5,0.0
+.venv/bin/python distill2.py --nested --no_teacher_only --student dynamic --Cs 0.1,0.3,1 --teachers F_pvt
+.venv/bin/python distill2.py --teachers F_pvtface_eeg --fixed F_pvtface_eeg,kss_split,4,0.5,dynamic --perm 30
 ```
 
 Model và dữ liệu ngoài repo:
@@ -416,3 +486,4 @@ Model và dữ liệu ngoài repo:
 | `train.py` | Các model, calibration, đánh giá leave-one-subject-out, kiểm định hoán vị |
 | `privileged.py` | Đặc trưng EOG/EEG/PVT theo cửa sổ cho thầy (cache `features/priv_*.npz`) |
 | `distill.py` | Thầy-trò, bỏ 1 người lồng nhau |
+| `distill2.py` | Thầy ghép muộn, trò rút gọn, chia KSS theo đoạn, chọn cấu hình lồng nhau, kiểm định hoán vị |
