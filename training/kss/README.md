@@ -16,6 +16,16 @@ Kết quả chính (14 người, đánh giá leave-one-subject-out):
 Chỉ dùng tín hiệu nhắm mắt (PERCLOS) thì được 0.74. Đầu, lông mày và miệng là dấu hiệu sớm,
 mạnh hơn nhắm mắt.
 
+Thầy-trò (mục 4.5), 2 mức, chọn cấu hình bằng LOSO lồng nhau:
+
+| Model | Dữ liệu | bal_acc |
+|---|---|---|
+| Thầy | camera + PVT + EEG (không dữ liệu mắt) | 0.925 |
+| **Trò ← thầy** (`dynamic`, 10 đặc trưng) | chỉ camera | **0.894** (hoán vị cả quy trình: p = 0.048) |
+| Trò không thầy (`dynamic`) | chỉ camera | 0.844 |
+
+Thầy hơn trò ở mọi thước đo, nhưng khoảng cách (+0.03) chưa có ý nghĩa thống kê với 14 người.
+
 ---
 
 ## 1. Bộ dữ liệu DROZY
@@ -335,8 +345,7 @@ Kết luận giống các thầy khác: thầy (≤ 0.90) không vượt `lr_mea
 3. **Ở mức từng cửa sổ không có cải thiện độc lập**: w~PVT của trò 0.19–0.24, ngang `lr_mean`.
 4. **EEG không giúp**: trong cùng phiên, điểm của model tương quan âm nhẹ với (θ+α)/β.
 
-→ **Giữ `lr_mean`** (13 đặc trưng, calibration cá nhân). Thầy-trò chỉ đáng thử lại khi có dữ liệu dài hơn
-hoặc nhiều người hơn.
+→ Với trò đủ 13 đặc trưng: **giữ `lr_mean`**. Với trò rút gọn thì thầy có giúp, xem mục 4.5.
 
 ### 4.5 Thầy-trò ghép muộn, trò rút gọn (`distill2.py`)
 
