@@ -1,0 +1,36 @@
+{
+  "schema": 1,
+  "prepared_date": "2026-12-11",
+  "repository": "Bui-Nguyen-Phong/driver-drowsiness-detection",
+  "branch": "codex/esp32-p4-camera-packages",
+  "storage": "git-lfs",
+  "target": "ESP32-P4",
+  "camera": "OV5647 MIPI-CSI",
+  "sdk": "ESP-IDF 5.5.2",
+  "hardware_tested": false,
+  "packages": [
+    {
+      "model": "KSS_FROZEN120",
+      "file": "KSS_FROZEN120_OV5647_MIPI_CSI_ESP32_P4_20261211.zip",
+      "bytes": 61538193,
+      "sha256": "e3ea3c171645405b9eacae324ce50deb1aeca88a7f900b46bc0753cbe734400a",
+      "prebuilt_profiles": ["pre3", "rev3"],
+      "eeg_used_at_training": false,
+      "eeg_needed_at_inference": false
+    },
+    {
+      "model": "PVT36_EEG_STUDENT",
+      "file": "PVT36_EEG_STUDENT_OV5647_MIPI_CSI_ESP32_P4_20261211.zip",
+      "bytes": 119337662,
+      "sha256": "83795e30fb6a4c3b17c2e7f22b48a367bd1de4a71fd611de57aec054b80bf0e4",
+      "prebuilt_profiles": ["pre3"],
+      "source_only_profiles": ["rev3"],
+      "eeg_used_at_training": true,
+      "eeg_needed_at_inference": false,
+      "configured_flash_bytes": 16777216,
+      "minimum_psram_bytes": 33554432,
+      "pre3_app_bytes": 15552048,
+      "app_partition_bytes": 15728640
+    }
+  ]
+}
