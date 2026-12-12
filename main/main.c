@@ -2,6 +2,7 @@
  * ESP32-P4 + OV5647 NoIR: MJPEG web camera server
  */
 
+#include <stdbool.h>
 #include "sdkconfig.h"
 #include "esp_err.h"
 #include "esp_log.h"
@@ -42,15 +43,22 @@ static void mdns_service_init(void)
     netbiosns_set_name(CONFIG_EXAMPLE_MDNS_HOST_NAME);
 }
 
-static void network_init(void)
+static bool network_init(void)
 {
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
     mdns_service_init();
 
-    /* Wi-Fi or Ethernet, as selected in menuconfig (Example Connection Configuration) */
-    ESP_ERROR_CHECK(example_connect());
+    /* Wi-Fi or Ethernet, as selected in menuconfig (Example Connection Configuration).
+     * A failure must not reboot the board: detection and alerts keep running without a network. */
+    esp_err_t err = example_connect();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "network unavailable (%s): web UI disabled, detection and alerts keep running",
+                 esp_err_to_name(err));
+        return false;
+    }
+    return true;
 }
 
 void app_main(void)
@@ -77,7 +85,9 @@ void app_main(void)
     /* Camera + face pipeline + speaker alerts run from here on, even if Wi-Fi never comes up */
     ESP_ERROR_CHECK(web_cam_capture_start(APP_CAMERA_DEV_PATH));
 
-    network_init();
+    if (!network_init()) {
+        return;
+    }
 
     ESP_ERROR_CHECK(web_cam_server_start(APP_CAMERA_DEV_PATH));
 

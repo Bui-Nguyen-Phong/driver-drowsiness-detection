@@ -105,16 +105,52 @@ enum {
 
 static uint32_t s_width, s_height, s_v4l2_fmt;
 static size_t s_frame_size;
-static dl::image::img_t s_img;              /* private copy of the frame used by the worker */
 
-static TaskHandle_t s_task;
-static std::atomic<bool> s_busy{false};
-static std::atomic<uint32_t> s_job{0};
+/* One worker per core in dual mode: each owns a frame copy and its own model instances, so two
+ * frames are analysed at the same time (frame N on one core, frame N+1 on the other). The
+ * per-person state below (tracked faces, calibration, alerts) is shared and only touched under
+ * s_state_lock. */
+#if CONFIG_APP_FACE_PIPELINE_DUAL
+#define N_WORKERS 2
+#else
+#define N_WORKERS 1
+#endif
+
+typedef struct {
+    int id;
+    int core;
+    TaskHandle_t task;
+    std::atomic<bool> busy;
+    uint32_t job;                           /* JOB_* bits, written before the notify */
+    uint32_t seq;                           /* frame sequence number */
+    int64_t frame_us;                       /* time the frame was handed over */
+    dl::image::img_t img;                   /* private copy of the frame */
+    /* stats, reset by the printer (under s_state_lock) */
+    std::atomic<int> pfld_runs;
+    std::atomic<int64_t> busy_us;
+} worker_t;
+
+static worker_t s_workers[N_WORKERS];
+static bool s_started;
 
 /* Scheduler (only touched from the capture path) */
 static uint32_t s_frame_idx;
 static bool s_detect_due;
 static bool s_pfld_due;
+
+/* Shared per-person state: tracked faces, calibration, alerts (under s_state_lock) */
+static SemaphoreHandle_t s_state_lock;
+static face_result_t s_track[FACE_PIPELINE_MAX_FACES];
+static int s_track_n;
+static uint32_t s_last_seq;                 /* newest frame whose result was applied */
+static int64_t s_last_t;                    /* clock fed to calibration/alerts, never goes back */
+static uint32_t s_last_det_seq;             /* newest frame whose detection was merged */
+
+/* Stats (updated under s_state_lock) */
+static struct {
+    int64_t t0, det_us, pfld_us, eye_us;
+    int det_runs, pfld_runs, pfld_faces, eye_runs, ppa_fail, stale;
+} s_stat;
 
 /* Published results */
 static SemaphoreHandle_t s_lock;
@@ -123,7 +159,7 @@ static face_result_t s_results[FACE_PIPELINE_MAX_FACES];
 static int s_result_count;
 static face_calib_t s_calib_pub;            /* published copy of s_cal, under s_lock */
 
-/* Session calibration (only touched by the worker task) */
+/* Session calibration (only touched under s_state_lock) */
 static struct {
     face_calib_state_t state;
     int64_t start_us, last_face_us, drift_since_us;
@@ -192,7 +228,8 @@ typedef struct {
 
 static bool eye_cls_init(eye_cls_t &e)
 {
-    e.model = new dl::Model((const char *)eye_espdl_start, fbs::MODEL_LOCATION_IN_FLASH_RODATA);
+    e.model = new dl::Model((const char *)eye_espdl_start, fbs::MODEL_LOCATION_IN_FLASH_RODATA,
+                            CONFIG_APP_EYE_INTERNAL_RAM_KB * 1024);
     e.in = e.model->get_inputs().begin()->second;
     e.out = e.model->get_outputs().begin()->second;
     if (e.in->get_dtype() != dl::DATA_TYPE_INT8 || e.out->get_dtype() != dl::DATA_TYPE_INT8 ||
@@ -211,6 +248,9 @@ static bool eye_cls_init(eye_cls_t &e)
         e.lut[v] = (int8_t)std::max(-128L, std::min(127L, q));
     }
 
+    dl::mem_info_t v = e.model->get_memory_info()["variable"];
+    ESP_LOGI(TAG, "eye model tensors: internal %u KB + PSRAM %u KB (limit %d KB)",
+             (unsigned)(v.internal / 1024), (unsigned)(v.psram / 1024), CONFIG_APP_EYE_INTERNAL_RAM_KB);
     ESP_LOGI(TAG, "eye model: input [%d,%d,%d] exp=%d, output %d logits exp=%d",
              e.in_h, e.in_w, e.in->shape[3], e.in->get_exponent(), e.out->get_size(), e.out->get_exponent());
     if (e.model->test() != ESP_OK) {    /* uses the test vectors embedded by esp-ppq */
@@ -254,7 +294,7 @@ static bool eye_contour(int n_pts, int eye, int *first, int *count, int *c0, int
 
 /* Crop one eye (rotated square, bilinear like cv2.INTER_LINEAR) straight into the model input,
  * run it and return P(closed), or -1. box receives cx, cy, side for drawing. */
-static float eye_cls_run(eye_cls_t &e, const float *pts, int n_pts, int eye, int16_t box[3])
+static float eye_cls_run(eye_cls_t &e, const uint8_t *img, const float *pts, int n_pts, int eye, int16_t box[3])
 {
     int first, count, c0, c1;
     box[0] = box[1] = box[2] = 0;
@@ -285,7 +325,6 @@ static float eye_cls_run(eye_cls_t &e, const float *pts, int n_pts, int eye, int
     box[1] = (int16_t)lroundf(cy);
     box[2] = (int16_t)lroundf(side);
 
-    const uint8_t *img = (const uint8_t *)s_img.data;
     int8_t *dst = (int8_t *)e.in->data;
     const float step_x = side / e.in_w, step_y = side / e.in_h;
     for (int j = 0; j < e.in_h; j++) {
@@ -502,10 +541,101 @@ static void audio_update(const face_result_t *faces, int n, int64_t now)
 
 static void log_landmarks(const face_result_t *faces, int n);
 
+/* Raw PFLD + eye result of one face, applied to the shared track under s_state_lock */
+typedef struct {
+    int x1, y1, x2, y2;                                 /* box the crop was made from */
+    int n_landmarks;
+    int16_t landmarks[FACE_PIPELINE_MAX_LANDMARKS * 2];
+    bool ratios_ok;
+    float ear, mar;                                     /* raw (unsmoothed) */
+    float eyep;                                         /* raw P(closed), < 0 if unknown */
+    int16_t eye_box[2][3];
+} face_raw_t;
+
+/* Merge a fresh detection into the shared track: new boxes keep the landmarks/state of the
+ * matching previous face until PFLD refreshes them. Caller holds s_state_lock. */
+static void merge_detection(const face_result_t *fresh, int n)
+{
+    static face_result_t merged[FACE_PIPELINE_MAX_FACES];      /* caller holds s_state_lock */
+    for (int i = 0; i < n; i++) {
+        face_result_t &r = merged[i];
+        r = fresh[i];
+        float best = LANDMARK_KEEP_IOU;
+        for (int k = 0; k < s_track_n; k++) {
+            float v = iou(r, s_track[k]);
+            if (v >= best && s_track[k].n_landmarks) {
+                best = v;
+                r.n_landmarks = s_track[k].n_landmarks;
+                memcpy(r.landmarks, s_track[k].landmarks, sizeof(r.landmarks));
+                r.ear = s_track[k].ear;
+                r.mar = s_track[k].mar;
+                r.eye_closed_p = s_track[k].eye_closed_p;
+                memcpy(r.eye_box, s_track[k].eye_box, sizeof(r.eye_box));
+                r.eyes_closed_since_us = s_track[k].eyes_closed_since_us;
+                r.mouth_open_since_us = s_track[k].mouth_open_since_us;
+                r.eyes_closed_alert = s_track[k].eyes_closed_alert;
+                r.yawn_alert = s_track[k].yawn_alert;
+            }
+        }
+    }
+    memcpy(s_track, merged, sizeof(face_result_t) * n);
+    s_track_n = n;
+}
+
+static void print_stats(int64_t now)
+{
+    const float secs = (now - s_stat.t0) / 1e6f;
+    char per_core[48] = "";
+    char load[48] = "";
+    int len = 0;
+    for (int w = 0; w < N_WORKERS; w++) {
+        int pct = (int)(100.0 * s_workers[w].busy_us.exchange(0) / (now - s_stat.t0));
+        len += snprintf(load + len, sizeof(load) - len, " core%d %d%%", s_workers[w].core, pct);
+    }
+#if N_WORKERS > 1
+    snprintf(per_core, sizeof(per_core), " (core%d %d + core%d %d)",
+             s_workers[0].core, s_workers[0].pfld_runs.exchange(0),
+             s_workers[1].core, s_workers[1].pfld_runs.exchange(0));
+#else
+    s_workers[0].pfld_runs.store(0);
+#endif
+    ESP_LOGI(TAG, "faces=%d | detect %.1f/s avg %.1f ms | pfld %.1f/s%s avg %.1f ms/face | eye avg %.2f ms/eye"
+             " | busy%s%s",
+             s_track_n, s_stat.det_runs / secs, s_stat.det_runs ? s_stat.det_us / 1000.0 / s_stat.det_runs : 0.0,
+             s_stat.pfld_runs / secs, per_core,
+             s_stat.pfld_faces ? s_stat.pfld_us / 1000.0 / s_stat.pfld_faces : 0.0,
+             s_stat.eye_runs ? s_stat.eye_us / 1000.0 / s_stat.eye_runs : 0.0,
+             load, s_stat.ppa_fail ? " (PPA errors)" : "");
+    if (s_stat.stale) {
+        ESP_LOGI(TAG, "%d results arrived after a newer frame (applied anyway)", s_stat.stale);
+    }
+    ESP_LOGI(TAG, "heap free: internal %u KB (min %u KB), PSRAM %u KB",
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+#if LOG_LANDMARKS
+    log_landmarks(s_track, s_track_n);
+#endif
+    memset(&s_stat, 0, sizeof(s_stat));
+    s_stat.t0 = now;
+}
+
 static void face_pipeline_task(void *arg)
 {
+    worker_t &wk = *(worker_t *)arg;
+    const dl::image::img_t &img = wk.img;
+
+    /* Load the models one worker at a time */
+    xSemaphoreTake(s_state_lock, portMAX_DELAY);
     HumanFaceDetect *detector = new HumanFaceDetect();
-    dl::Model *pfld = new dl::Model((const char *)pfld_espdl_start, fbs::MODEL_LOCATION_IN_FLASH_RODATA);
+    /* Intermediate tensors go to internal RAM first (up to the limit), the rest to PSRAM */
+    dl::Model *pfld = new dl::Model((const char *)pfld_espdl_start, fbs::MODEL_LOCATION_IN_FLASH_RODATA,
+                                    CONFIG_APP_PFLD_INTERNAL_RAM_KB * 1024);
+    {
+        dl::mem_info_t v = pfld->get_memory_info()["variable"];
+        ESP_LOGI(TAG, "worker %d: PFLD tensors internal %u KB + PSRAM %u KB (limit %d KB)", wk.id,
+                 (unsigned)(v.internal / 1024), (unsigned)(v.psram / 1024), CONFIG_APP_PFLD_INTERNAL_RAM_KB);
+    }
 
     dl::TensorBase *p_in = pfld->get_inputs().begin()->second;
     dl::TensorBase *p_out = pfld->get_outputs().begin()->second;
@@ -514,8 +644,8 @@ static void face_pipeline_task(void *arg)
     const int n_pts = std::min(p_out->get_size() / 2, FACE_PIPELINE_MAX_LANDMARKS);
     const bool out_int8 = p_out->get_dtype() == dl::DATA_TYPE_INT8;
     const float out_scale = ldexpf(1.f, p_out->get_exponent());
-    ESP_LOGI(TAG, "PFLD input [%d,%d,%d] %s, output %d values (%d points) %s exp=%d",
-             in_h, in_w, in_c, p_in->get_dtype_string(), p_out->get_size(), n_pts,
+    ESP_LOGI(TAG, "worker %d (core %d): PFLD input [%d,%d,%d] %s, output %d values (%d points) %s exp=%d",
+             wk.id, wk.core, in_h, in_w, in_c, p_in->get_dtype_string(), p_out->get_size(), n_pts,
              p_out->get_dtype_string(), p_out->get_exponent());
 
     /* PPA target: PPA can only produce RGB565 or BGR888 from an RGB565 source.
@@ -530,112 +660,94 @@ static void face_pipeline_task(void *arg)
     dl::image::ImagePreprocessor pfld_pre(pfld, PFLD_MEAN, PFLD_STD, PFLD_RGB_SWAP);
 
 #if CONFIG_APP_EYE_CLASSIFIER_ENABLE
-    static eye_cls_t eye_cls;
-    const bool eye_ok = eye_cls_init(eye_cls);
+    eye_cls_t *eye_cls = new eye_cls_t();
+    const bool eye_ok = eye_cls_init(*eye_cls);
 #endif
 
     if (in_c != 3 || !face_img.data) {
-        ESP_LOGE(TAG, "PFLD setup failed (channels=%d), pipeline stopped", in_c);
+        ESP_LOGE(TAG, "worker %d: PFLD setup failed (channels=%d), worker stopped", wk.id, in_c);
+        xSemaphoreGive(s_state_lock);
+        wk.busy.store(true);            /* never dispatch to this worker */
         vTaskDelete(NULL);
         return;
     }
 
-    static float pts[FACE_PIPELINE_MAX_LANDMARKS * 2];     /* float landmarks of the face being processed */
+    xSemaphoreGive(s_state_lock);
 
-    /* Worker-private copy of the current faces */
-    face_result_t work[FACE_PIPELINE_MAX_FACES];
-    int work_n = 0;
+    float *pts = new float[FACE_PIPELINE_MAX_LANDMARKS * 2];    /* float landmarks of the face being processed */
+    /* Per-worker buffers on the heap: the models need the task stack */
+    face_result_t *faces = new face_result_t[FACE_PIPELINE_MAX_FACES];   /* boxes to process (snapshot of the track) */
+    face_result_t *fresh = new face_result_t[FACE_PIPELINE_MAX_FACES];   /* detector output */
+    face_raw_t *raw = new face_raw_t[FACE_PIPELINE_MAX_FACES];
 
-    /* Stats */
-    int64_t stat_t0 = esp_timer_get_time();
-    int64_t det_us = 0, pfld_us = 0;
-    int det_runs = 0, pfld_runs = 0, pfld_faces = 0, ppa_fail = 0;
-    int64_t eye_us = 0;
-    int eye_runs = 0;
+    wk.busy.store(false);               /* ready for frames */
 
     while (true) {
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        uint32_t job = s_job.load();
+        const uint32_t job = wk.job;
+        const uint32_t seq = wk.seq;
+        const int64_t t_frame = wk.frame_us;
+        const int64_t t_start = esp_timer_get_time();
+        int64_t det_us = 0, pfld_us = 0, eye_us = 0;
+        int det_runs = 0, pfld_faces = 0, eye_runs = 0, ppa_fail = 0;
 
-        /* 1) Detector */
+        /* 1) Detector (on this worker's frame, no lock held) */
+        int fresh_n = 0;
         if (job & JOB_DETECT) {
             int64_t t0 = esp_timer_get_time();
-            std::list<dl::detect::result_t> &faces = detector->run(s_img);
-            det_us += esp_timer_get_time() - t0;
-            det_runs++;
-
-            face_result_t fresh[FACE_PIPELINE_MAX_FACES];
-            int n = 0;
-            for (auto &f : faces) {
-                if (n >= FACE_PIPELINE_MAX_FACES) {
+            std::list<dl::detect::result_t> &found = detector->run(img);
+            det_us = esp_timer_get_time() - t0;
+            det_runs = 1;
+            for (auto &f : found) {
+                if (fresh_n >= FACE_PIPELINE_MAX_FACES) {
                     break;
                 }
                 f.limit_box(s_width, s_height);
-                face_result_t &r = fresh[n];
+                face_result_t &r = fresh[fresh_n++];
+                memset(&r, 0, sizeof(r));
                 r.x1 = f.box[0];
                 r.y1 = f.box[1];
                 r.x2 = f.box[2];
                 r.y2 = f.box[3];
                 r.score = f.score;
-                r.n_landmarks = 0;
                 r.ear = r.mar = r.eye_closed_p = -1.f;
-                memset(r.eye_box, 0, sizeof(r.eye_box));
-                r.eyes_closed_since_us = r.mouth_open_since_us = 0;
-                r.eyes_closed_alert = r.yawn_alert = false;
-
-                /* Keep the landmarks of the matching previous face until PFLD refreshes them */
-                float best = LANDMARK_KEEP_IOU;
-                for (int k = 0; k < work_n; k++) {
-                    float v = iou(r, work[k]);
-                    if (v >= best && work[k].n_landmarks) {
-                        best = v;
-                        r.n_landmarks = work[k].n_landmarks;
-                        memcpy(r.landmarks, work[k].landmarks, sizeof(r.landmarks));
-                        r.ear = work[k].ear;
-                        r.mar = work[k].mar;
-                        r.eye_closed_p = work[k].eye_closed_p;
-                        memcpy(r.eye_box, work[k].eye_box, sizeof(r.eye_box));
-                        r.eyes_closed_since_us = work[k].eyes_closed_since_us;
-                        r.mouth_open_since_us = work[k].mouth_open_since_us;
-                        r.eyes_closed_alert = work[k].eyes_closed_alert;
-                        r.yawn_alert = work[k].yawn_alert;
-                    }
-                }
-                n++;
-            }
-            memcpy(work, fresh, sizeof(face_result_t) * n);
-            work_n = n;
-        }
-
-        /* The largest face drives the session calibration */
-        int main_idx = -1;
-        for (int i = 0, best_w = 0; i < work_n; i++) {
-            if (work[i].x2 - work[i].x1 > best_w) {
-                best_w = work[i].x2 - work[i].x1;
-                main_idx = i;
             }
         }
-        bool main_sampled = false;
-        float main_ear = 0, main_mar = 0, main_eyep = -1.f;
 
-        /* 2..5) PFLD on every known face, using the current frame */
+        /* Merge the detection, then take the boxes to run PFLD on */
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        if ((job & JOB_DETECT) && (int32_t)(seq - s_last_det_seq) > 0) {
+            merge_detection(fresh, fresh_n);
+            s_last_det_seq = seq;
+        }
+        const int n_faces = s_track_n;
+        memcpy(faces, s_track, sizeof(face_result_t) * n_faces);
+        xSemaphoreGive(s_state_lock);
+
+        /* 2..5) PFLD + eye model on every known face, using this worker's frame (no lock held) */
+        int n_raw = 0;
         if (job & JOB_PFLD) {
-            for (int i = 0; i < work_n; i++) {
-                face_result_t &r = work[i];
-                std::vector<int> crop = make_crop(r, s_width, s_height);
+            for (int i = 0; i < n_faces; i++) {
+                const face_result_t &f = faces[i];
+                std::vector<int> crop = make_crop(f, s_width, s_height);
                 if (crop[2] - crop[0] < 2 || crop[3] - crop[1] < 2) {
                     continue;
                 }
 
                 int64_t t0 = esp_timer_get_time();
                 float sx = 0, sy = 0;
-                if (dl::image::resize_ppa(s_img, face_img, ppa, crop, &sx, &sy) != ESP_OK || sx <= 0 || sy <= 0) {
+                if (dl::image::resize_ppa(img, face_img, ppa, crop, &sx, &sy) != ESP_OK || sx <= 0 || sy <= 0) {
                     ppa_fail++;
                     continue;
                 }
                 pfld_pre.preprocess(face_img);
                 pfld->run();
 
+                face_raw_t &r = raw[n_raw++];
+                r.x1 = f.x1;
+                r.y1 = f.y1;
+                r.x2 = f.x2;
+                r.y2 = f.y2;
                 /* Dequantize + map to frame coordinates (PFLD outputs [0,1] relative to its input) */
                 float cw = (float)in_w / sx, ch = (float)in_h / sy;   /* crop area covered by the PPA output */
                 for (int k = 0; k < n_pts; k++) {
@@ -654,85 +766,144 @@ static void face_pipeline_task(void *arg)
                 }
                 r.n_landmarks = n_pts;
                 /* Ratios from the unrounded points: rounding would add noise on a few-pixel eye height */
-                float ear, mar;
-                if (compute_ratios(pts, n_pts, &ear, &mar)) {
-                    const float a = METRIC_SMOOTHING;
-                    r.ear = r.ear < 0 ? ear : a * ear + (1.f - a) * r.ear;
-                    r.mar = r.mar < 0 ? mar : a * mar + (1.f - a) * r.mar;
-                    if (i == main_idx) {
-                        main_sampled = true;        /* calibration uses raw values, medians do the smoothing */
-                        main_ear = ear;
-                        main_mar = mar;
-                    }
-                } else {
-                    r.ear = r.mar = -1.f;
-                }
+                r.ratios_ok = compute_ratios(pts, n_pts, &r.ear, &r.mar);
+                r.eyep = -1.f;
+                memset(r.eye_box, 0, sizeof(r.eye_box));
 
 #if CONFIG_APP_EYE_CLASSIFIER_ENABLE
                 if (eye_ok) {
                     int64_t te = esp_timer_get_time();
-                    float p0 = eye_cls_run(eye_cls, pts, n_pts, 0, r.eye_box[0]);
-                    float p1 = eye_cls_run(eye_cls, pts, n_pts, 1, r.eye_box[1]);
+                    const uint8_t *frame = (const uint8_t *)img.data;
+                    float p0 = eye_cls_run(*eye_cls, frame, pts, n_pts, 0, r.eye_box[0]);
+                    float p1 = eye_cls_run(*eye_cls, frame, pts, n_pts, 1, r.eye_box[1]);
                     eye_us += esp_timer_get_time() - te;
                     eye_runs += 2;
                     if (p0 >= 0 && p1 >= 0) {
-                        float p = 0.5f * (p0 + p1);     /* both eyes */
-                        const float a = METRIC_SMOOTHING;
-                        r.eye_closed_p = r.eye_closed_p < 0 ? p : a * p + (1.f - a) * r.eye_closed_p;
-                        if (i == main_idx) {
-                            main_eyep = p;
+                        r.eyep = 0.5f * (p0 + p1);     /* both eyes */
+                    }
+                }
+#endif
+                pfld_us += esp_timer_get_time() - t0;
+                pfld_faces++;
+            }
+        }
+
+        /* Apply the result to the shared state, in frame order */
+        xSemaphoreTake(s_state_lock, portMAX_DELAY);
+        s_stat.det_us += det_us;
+        s_stat.det_runs += det_runs;
+        s_stat.pfld_us += pfld_us;
+        s_stat.pfld_faces += pfld_faces;
+        s_stat.eye_us += eye_us;
+        s_stat.eye_runs += eye_runs;
+        s_stat.ppa_fail += ppa_fail;
+
+        /* The other worker may already have applied a newer frame (it can be faster: worker 1 is
+         * pre-empted by the capture/HTTP tasks). The result is still used, it is only a few tens
+         * of ms older; the clock fed to calibration/alerts is kept monotonic. */
+        if ((int32_t)(seq - s_last_seq) <= 0) {
+            s_stat.stale++;
+        } else {
+            s_last_seq = seq;
+        }
+        const int64_t t_apply = std::max(t_frame, s_last_t);
+        s_last_t = t_apply;
+        {
+            if (job & JOB_PFLD) {
+                s_stat.pfld_runs++;
+                wk.pfld_runs++;
+            }
+
+            /* The largest face drives the session calibration */
+            int main_idx = -1;
+            for (int i = 0, best_w = 0; i < s_track_n; i++) {
+                if (s_track[i].x2 - s_track[i].x1 > best_w) {
+                    best_w = s_track[i].x2 - s_track[i].x1;
+                    main_idx = i;
+                }
+            }
+            bool main_sampled = false;
+            float main_ear = 0, main_mar = 0, main_eyep = -1.f;
+
+            /* Each raw result goes to the tracked face it was computed for (same box, or the box a
+             * newer detection replaced it with) */
+            const float a = METRIC_SMOOTHING;
+            for (int j = 0; j < n_raw; j++) {
+                const face_raw_t &q = raw[j];
+                face_result_t box = {};
+                box.x1 = q.x1;
+                box.y1 = q.y1;
+                box.x2 = q.x2;
+                box.y2 = q.y2;
+                int ti = -1;
+                float best = LANDMARK_KEEP_IOU;
+                for (int k = 0; k < s_track_n; k++) {
+                    float v = iou(box, s_track[k]);
+                    if (v >= best) {
+                        best = v;
+                        ti = k;
+                    }
+                }
+                if (ti < 0) {
+                    continue;
+                }
+                face_result_t &r = s_track[ti];
+                r.n_landmarks = q.n_landmarks;
+                memcpy(r.landmarks, q.landmarks, sizeof(int16_t) * 2 * q.n_landmarks);
+                if (q.ratios_ok) {
+                    r.ear = r.ear < 0 ? q.ear : a * q.ear + (1.f - a) * r.ear;
+                    r.mar = r.mar < 0 ? q.mar : a * q.mar + (1.f - a) * r.mar;
+                    if (ti == main_idx) {
+                        main_sampled = true;    /* calibration uses raw values, medians do the smoothing */
+                        main_ear = q.ear;
+                        main_mar = q.mar;
+                    }
+                } else {
+                    r.ear = r.mar = -1.f;
+                }
+#if CONFIG_APP_EYE_CLASSIFIER_ENABLE
+                if (eye_ok) {
+                    memcpy(r.eye_box, q.eye_box, sizeof(r.eye_box));
+                    if (q.eyep >= 0) {
+                        r.eye_closed_p = r.eye_closed_p < 0 ? q.eyep : a * q.eyep + (1.f - a) * r.eye_closed_p;
+                        if (ti == main_idx) {
+                            main_eyep = q.eyep;
                         }
                     } else {
                         r.eye_closed_p = -1.f;
                     }
                 }
 #endif
-
-                pfld_us += esp_timer_get_time() - t0;
-                pfld_faces++;
             }
-            pfld_runs++;
+
+            /* Session calibration, then alerts against its thresholds */
+            calib_update(main_idx >= 0 ? &s_track[main_idx] : NULL, main_sampled, main_ear, main_mar, main_eyep, t_apply);
+            for (int i = 0; i < s_track_n; i++) {
+                update_alerts(s_track[i], t_apply);
+            }
+            audio_update(s_track, s_track_n, t_apply);
+
+            face_calib_t cal = s_cal.th;
+            cal.state = s_cal.state;
+            cal.progress = s_cal.state == FACE_CALIB_RUNNING ?
+                           std::min(1.f, (float)(t_apply - s_cal.start_us) / CALIB_DURATION_US) : 0.f;
+
+            /* Publish */
+            xSemaphoreTake(s_lock, portMAX_DELAY);
+            memcpy(s_results, s_track, sizeof(face_result_t) * s_track_n);
+            s_result_count = s_track_n;
+            s_calib_pub = cal;
+            xSemaphoreGive(s_lock);
         }
-
-        /* Session calibration, then alerts against its thresholds */
-        int64_t t_now = esp_timer_get_time();
-        calib_update(main_idx >= 0 ? &work[main_idx] : NULL, main_sampled, main_ear, main_mar, main_eyep, t_now);
-        for (int i = 0; i < work_n; i++) {
-            update_alerts(work[i], t_now);
-        }
-        audio_update(work, work_n, t_now);
-
-        face_calib_t cal = s_cal.th;
-        cal.state = s_cal.state;
-        cal.progress = s_cal.state == FACE_CALIB_RUNNING ?
-                       std::min(1.f, (float)(t_now - s_cal.start_us) / CALIB_DURATION_US) : 0.f;
-
-        /* Publish */
-        xSemaphoreTake(s_lock, portMAX_DELAY);
-        memcpy(s_results, work, sizeof(face_result_t) * work_n);
-        s_result_count = work_n;
-        s_calib_pub = cal;
-        xSemaphoreGive(s_lock);
-
-        s_busy.store(false);
 
         int64_t now = esp_timer_get_time();
-        if (now - stat_t0 >= STATS_PERIOD_US) {
-            float secs = (now - stat_t0) / 1e6f;
-            ESP_LOGI(TAG, "faces=%d | detect %.1f/s avg %.1f ms | pfld %.1f/s avg %.1f ms/face | eye avg %.2f ms/eye%s",
-                     work_n, det_runs / secs, det_runs ? det_us / 1000.0 / det_runs : 0.0,
-                     pfld_runs / secs, pfld_faces ? pfld_us / 1000.0 / pfld_faces : 0.0,
-                     eye_runs ? eye_us / 1000.0 / eye_runs : 0.0,
-                     ppa_fail ? " (PPA errors)" : "");
-#if LOG_LANDMARKS
-            log_landmarks(work, work_n);
-#endif
-            stat_t0 = now;
-            det_us = pfld_us = 0;
-            det_runs = pfld_runs = pfld_faces = ppa_fail = 0;
-            eye_us = 0;
-            eye_runs = 0;
+        wk.busy_us += now - t_start;
+        if (now - s_stat.t0 >= STATS_PERIOD_US) {
+            print_stats(now);
         }
+        xSemaphoreGive(s_state_lock);
+
+        wk.busy.store(false);
     }
 }
 
@@ -761,16 +932,17 @@ static void log_landmarks(const face_result_t *faces, int n)
 
 extern "C" esp_err_t face_pipeline_init(uint32_t width, uint32_t height, uint32_t pixel_format)
 {
-    ESP_RETURN_ON_FALSE(!s_task, ESP_ERR_INVALID_STATE, TAG, "already initialized");
+    ESP_RETURN_ON_FALSE(!s_started, ESP_ERR_INVALID_STATE, TAG, "already initialized");
 
     size_t bpp;
+    dl::image::pix_type_t pix_type;
     switch (pixel_format) {
     case V4L2_PIX_FMT_RGB565:
-        s_img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE;
+        pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565LE;
         bpp = 2;
         break;
     case V4L2_PIX_FMT_RGB565X:
-        s_img.pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565BE;
+        pix_type = dl::image::DL_IMAGE_PIX_TYPE_RGB565BE;
         bpp = 2;
         break;
     default:
@@ -783,30 +955,50 @@ extern "C" esp_err_t face_pipeline_init(uint32_t width, uint32_t height, uint32_
     s_v4l2_fmt = pixel_format;
     s_frame_size = width * height * bpp;
 
-    /* Read by the CPU (detector) and by the PPA DMA */
-    void *buf = heap_caps_aligned_calloc(128, 1, s_frame_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
-    ESP_RETURN_ON_FALSE(buf, ESP_ERR_NO_MEM, TAG, "no memory for frame copy");
-    s_img.data = buf;
-    s_img.width = (uint16_t)width;
-    s_img.height = (uint16_t)height;
-
     s_lock = xSemaphoreCreateMutex();
     s_draw_lock = xSemaphoreCreateMutex();
-    ESP_RETURN_ON_FALSE(s_lock && s_draw_lock, ESP_ERR_NO_MEM, TAG, "no memory for mutex");
+    s_state_lock = xSemaphoreCreateMutex();
+    ESP_RETURN_ON_FALSE(s_lock && s_draw_lock && s_state_lock, ESP_ERR_NO_MEM, TAG, "no memory for mutex");
+    s_stat.t0 = esp_timer_get_time();
 
-#if CONFIG_APP_FACE_PIPELINE_TASK_CORE == CONFIG_APP_HTTP_SERVER_TASK_CORE
+#if !CONFIG_APP_FACE_PIPELINE_DUAL && CONFIG_APP_FACE_PIPELINE_TASK_CORE == CONFIG_APP_HTTP_SERVER_TASK_CORE
 #warning "Face pipeline and HTTP server share a core: detection and streaming will slow each other down"
 #endif
-    /* Dedicated core: HTTP, lwIP, Wi-Fi (esp_hosted), timers run on the other one */
-    BaseType_t ok = xTaskCreatePinnedToCore(face_pipeline_task, "face_pipeline", CONFIG_APP_FACE_PIPELINE_TASK_STACK,
-                                            NULL, CONFIG_APP_FACE_PIPELINE_TASK_PRIORITY, &s_task,
-                                            CONFIG_APP_FACE_PIPELINE_TASK_CORE);
-    ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "failed to create task");
+    /* Worker 0 owns the pipeline core. In dual mode worker 1 runs on the other core at a priority
+     * below the capture/HTTP/audio tasks, so it only uses the time they leave free. */
+    for (int w = 0; w < N_WORKERS; w++) {
+        worker_t &wk = s_workers[w];
+        wk.id = w;
+        wk.core = w == 0 ? CONFIG_APP_FACE_PIPELINE_TASK_CORE : 1 - CONFIG_APP_FACE_PIPELINE_TASK_CORE;
+        wk.busy.store(true);            /* set to false by the worker once its models are loaded */
+        wk.pfld_runs.store(0);
+        wk.busy_us.store(0);
+
+        /* Read by the CPU (detector, eye crops) and by the PPA DMA */
+        void *buf = heap_caps_aligned_calloc(128, 1, s_frame_size, MALLOC_CAP_SPIRAM | MALLOC_CAP_DMA);
+        ESP_RETURN_ON_FALSE(buf, ESP_ERR_NO_MEM, TAG, "no memory for frame copy %d", w);
+        wk.img.data = buf;
+        wk.img.width = (uint16_t)width;
+        wk.img.height = (uint16_t)height;
+        wk.img.pix_type = pix_type;
+
+#if CONFIG_APP_FACE_PIPELINE_DUAL
+        const int prio = w == 0 ? CONFIG_APP_FACE_PIPELINE_TASK_PRIORITY : CONFIG_APP_FACE_PIPELINE_TASK2_PRIORITY;
+#else
+        const int prio = CONFIG_APP_FACE_PIPELINE_TASK_PRIORITY;
+#endif
+        char name[16];
+        snprintf(name, sizeof(name), "face_pipe%d", w);
+        BaseType_t ok = xTaskCreatePinnedToCore(face_pipeline_task, name, CONFIG_APP_FACE_PIPELINE_TASK_STACK,
+                                                &wk, prio, &wk.task, wk.core);
+        ESP_RETURN_ON_FALSE(ok == pdPASS, ESP_ERR_NO_MEM, TAG, "failed to create worker %d", w);
+    }
 
     s_detect_due = true;
     s_pfld_due = true;
-    ESP_LOGI(TAG, "started: %" PRIu32 "x%" PRIu32 ", detector every %d frames, PFLD every %d frames",
-             width, height, CONFIG_APP_FACE_DETECT_EVERY_N_FRAMES, CONFIG_APP_PFLD_EVERY_N_FRAMES);
+    s_started = true;
+    ESP_LOGI(TAG, "started: %" PRIu32 "x%" PRIu32 ", %d worker(s), detector every %d frames, PFLD every %d frames",
+             width, height, N_WORKERS, CONFIG_APP_FACE_DETECT_EVERY_N_FRAMES, CONFIG_APP_PFLD_EVERY_N_FRAMES);
     return ESP_OK;
 }
 
@@ -842,11 +1034,11 @@ extern "C" void face_pipeline_recalibrate(void)
     s_recalib_req.store(true);
 }
 
-/* Hand the frame to the worker if a job is due and the worker is idle.
- * A due job that cannot be dispatched (worker busy) stays pending for the next frame. */
+/* Hand the frame to an idle worker if a job is due.
+ * A due job that cannot be dispatched (all workers busy) stays pending for the next frame. */
 static void schedule(const uint8_t *frame, size_t size)
 {
-    if (!s_task || size < s_frame_size) {
+    if (!s_started || size < s_frame_size) {
         return;
     }
 
@@ -861,18 +1053,25 @@ static void schedule(const uint8_t *frame, size_t size)
         return;
     }
 
-    bool expected = false;
-    if (!s_busy.compare_exchange_strong(expected, true)) {
+    worker_t *wk = NULL;
+    for (int w = 0; w < N_WORKERS && !wk; w++) {
+        bool expected = false;
+        if (s_workers[w].busy.compare_exchange_strong(expected, true)) {
+            wk = &s_workers[w];
+        }
+    }
+    if (!wk) {
         return;
     }
 
-    uint32_t job = (s_detect_due ? JOB_DETECT : 0) | (s_pfld_due ? JOB_PFLD : 0);
+    wk->job = (s_detect_due ? JOB_DETECT : 0) | (s_pfld_due ? JOB_PFLD : 0);
     s_detect_due = false;
     s_pfld_due = false;
 
-    memcpy(s_img.data, frame, s_frame_size);
-    s_job.store(job);
-    xTaskNotifyGive(s_task);
+    memcpy(wk->img.data, frame, s_frame_size);
+    wk->seq = s_frame_idx;
+    wk->frame_us = esp_timer_get_time();
+    xTaskNotifyGive(wk->task);
 }
 
 /* ---------------- Drawing (RGB565 in place) ---------------- */
@@ -982,7 +1181,7 @@ static void draw_label(uint8_t *frame, int x, int y, const char *str, int scale,
 
 extern "C" void face_pipeline_draw(uint8_t *frame)
 {
-    if (!s_task) {
+    if (!s_started) {
         return;
     }
 
@@ -1070,14 +1269,14 @@ extern "C" void face_pipeline_draw(uint8_t *frame)
 
 extern "C" void face_pipeline_submit(const uint8_t *frame, size_t size)
 {
-    if (s_task) {
+    if (s_started) {
         schedule(frame, size);
     }
 }
 
 extern "C" void face_pipeline_on_frame(uint8_t *frame, size_t size)
 {
-    if (!s_task) {
+    if (!s_started) {
         return;
     }
     /* Schedule first: the worker gets a clean copy without the overlay */

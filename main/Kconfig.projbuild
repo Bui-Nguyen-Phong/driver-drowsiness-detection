@@ -162,6 +162,44 @@ menu "Example Configuration"
             help
                 Core dedicated to the detector + PFLD. Keep it different from APP_HTTP_SERVER_TASK_CORE.
 
+        config APP_FACE_PIPELINE_DUAL
+            bool "Dual worker: one PFLD + eye model instance per core"
+            default y
+            depends on APP_FACE_PIPELINE_ENABLE
+            help
+                Runs a second pipeline worker (own frame copy, detector, PFLD and eye model) on the
+                other core. Consecutive frames go to whichever worker is idle, so two frames are
+                analysed at the same time: more landmark updates per second, same latency per frame.
+                The shared face tracking / calibration / alerts are updated under a lock
+                (a result that comes back after a newer one is still applied).
+
+        config APP_FACE_PIPELINE_TASK2_PRIORITY
+            int "Second worker priority (on the HTTP/capture core)"
+            default 3
+            range 1 24
+            depends on APP_FACE_PIPELINE_DUAL
+            help
+                Keep it below APP_CAPTURE_TASK_PRIORITY, APP_HTTP_SERVER_TASK_PRIORITY and the speaker
+                task (4), so the camera, stream and alerts keep running; the second worker only uses
+                the time they leave free on that core.
+
+        config APP_PFLD_INTERNAL_RAM_KB
+            int "Internal RAM for PFLD intermediate tensors (KB, per worker)"
+            default 32
+            range 0 512
+            depends on APP_FACE_PIPELINE_ENABLE
+            help
+                ESP-DL places the model's intermediate tensors in internal RAM first, up to this size,
+                and the rest in PSRAM. Internal RAM does not go through the cache/PSRAM bus, which
+                both cores share. 0 = everything in PSRAM. Too large and Wi-Fi / DMA run out of
+                internal RAM (check the "heap free: internal" log line).
+
+        config APP_EYE_INTERNAL_RAM_KB
+            int "Internal RAM for the eye model intermediate tensors (KB, per worker)"
+            default 8
+            range 0 128
+            depends on APP_EYE_CLASSIFIER_ENABLE
+
         config APP_FACE_PIPELINE_TASK_STACK
             int "Pipeline task stack size"
             default 16384
