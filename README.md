@@ -1,5 +1,9 @@
 # Face Landmark Cam — ESP32-P4 + OV5647
 
+> **Phong chạy bài đo phản ứng PVT với OV5647 (19/12/2026)**<br>
+> [Hướng dẫn tải, chọn bản nạp và tự làm bài 10 phút](./handoff/pvt3-ov5647-20261219/README.md) · [Tải PVT3_Phong.zip](https://github.com/Bui-Nguyen-Phong/driver-drowsiness-detection/raw/refs/heads/codex/esp32-p4-camera-packages/handoff/pvt3-ov5647-20261219/PVT3_Phong.zip)<br>
+> Gói thử riêng này thay chương trình đang chạy trên bo. Hãy sao lưu trước khi nạp. Có thể tập bấm 60 giây trên máy tính khi chưa nối bo.
+
 Hệ thống **phát hiện buồn ngủ** chạy hoàn toàn trên **ESP32-P4** (Waveshare ESP32-P4-Module-DEV-KIT) với camera **OV5647 NoIR (MIPI-CSI)**:
 
 - phát hiện khuôn mặt (esp-dl `HumanFaceDetect`, MSR+MNP) → **landmark** (model **PFLD**) → phân loại **mắt mở/nhắm** (model `open_closed_eye`) + tỉ lệ miệng **MAR**;
